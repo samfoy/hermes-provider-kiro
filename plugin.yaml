@@ -1,0 +1,11 @@
+name: kiro
+kind: model-provider
+version: 1.0.0
+description: >
+  Kiro API (AWS CodeWhisperer / Q) as a Hermes provider. Exposes 21 models on one
+  entitlement, including claude-opus-5, claude-sonnet-5 and the gpt-5.6 family,
+  with 1M context on the Claude 5 / 4.6+ tier. Auth is an OIDC bearer token read
+  from the kiro-cli or Kiro IDE store and refreshed automatically. A local
+  loopback proxy translates OpenAI Chat Completions to Kiro's conversationState
+  request and its binary event-stream response.
+author: samfp
