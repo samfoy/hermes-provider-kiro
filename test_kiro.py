@@ -321,6 +321,46 @@ def test_unknown_model_passes_through_for_authoritative_server_error():
     assert resolve_model_id("not-a-model") == "not-a-model"
 
 
+def test_unnamed_models_rank_by_capability_not_last():
+    """A model absent from _RANK must interleave by capability.
+
+    Internal previews and account-specific entitlements are not in the curated
+    name list, and ranking them last put a 1M-context Claude below 200K models.
+    """
+    import models as models_mod
+
+    catalog = {
+        "claude-opus-5": models_mod.ModelInfo("claude-opus-5", 1_000_000, 128_000),
+        "claude-sonnet-4.5": models_mod.ModelInfo("claude-sonnet-4.5", 200_000, 64_000),
+        "auto": models_mod.ModelInfo("auto", 1_000_000, 64_000),
+        # Not in _RANK: same tier as opus-5.
+        "claude-preview-x": models_mod.ModelInfo("claude-preview-x", 1_000_000, 128_000),
+        # Not in _RANK: weak, must not jump the strong models.
+        "tiny-preview": models_mod.ModelInfo("tiny-preview", 32_000, 4_096),
+    }
+    saved, saved_t = models_mod._cache, models_mod._cache_time
+    models_mod._cache, models_mod._cache_time = catalog, 9e18
+    try:
+        order = models_mod.list_models()
+    finally:
+        models_mod._cache, models_mod._cache_time = saved, saved_t
+
+    # The 1M/128K unnamed Claude outranks the 200K named one.
+    assert order.index("claude-preview-x") < order.index("claude-sonnet-4.5")
+    # ...and the weak unnamed model does not.
+    assert order.index("tiny-preview") > order.index("claude-sonnet-4.5")
+
+
+def test_unnamed_claude_still_gets_effort_offline():
+    """Offline effort must key on family/capability, not a name list, or an
+    entitled preview silently loses reasoning control."""
+    import models as models_mod
+
+    field, values = models_mod._fallback_effort("claude-preview-5")
+    assert field == "output_config"
+    assert "max" in values
+
+
 def test_effort_uses_the_field_each_family_declares():
     assert build_effort("gpt-5.6-sol", "xhigh") == {"reasoning": {"effort": "xhigh"}}
     claude = build_effort("claude-opus-5", "max")

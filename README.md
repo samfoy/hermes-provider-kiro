@@ -95,6 +95,23 @@ Hermes ──OpenAI/SSE──> 127.0.0.1:8795 ──Kiro JSON + eventstream─�
 * `reasoning_effort` on both schema shapes.
 * Default provider unaffected.
 
+## Model list and ordering
+
+The catalog comes from the authenticated management endpoint, so the picker shows
+exactly what **your** account is entitled to — including preview and
+account-specific models that are not named anywhere in this source tree.
+
+Ordering is capability-derived, not a hardcoded whitelist. Models this repo names
+explicitly use a curated rank; anything else is placed by family, context window
+and max output, so an entitled 1M-context Claude preview sorts next to the other
+1M Claude models instead of at the bottom of the list. The same applies to
+reasoning effort: it is read from each model's live schema, with a
+family-and-capability fallback when discovery is unavailable.
+
+Practical effect: when Kiro adds a model, or your account gains one, it appears
+in the right place with the right window and the right effort control, with no
+change to this plugin.
+
 ## Context windows
 
 Windows come from the live catalog and are published in the proxy's

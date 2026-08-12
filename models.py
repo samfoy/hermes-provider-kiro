@@ -62,6 +62,12 @@ _FALLBACK: tuple[tuple[str, int, int], ...] = (
 )
 
 # Picker order: most capable first. Claude 5 > Claude 4.x > GPT > the rest.
+#
+# Only publicly-announced models are listed by name. Anything the catalog serves
+# that is absent here — internal previews, new releases, account-specific
+# entitlements — is ranked by ``_derived_rank`` from its live capability instead
+# of being dumped at the end. That keeps unannounced model names out of this
+# source file while still sorting them correctly for whoever is entitled to them.
 _RANK = {
     "claude-opus-5": 0,
     "claude-sonnet-5": 1,
@@ -149,17 +155,32 @@ def _fallback_catalog() -> dict[str, ModelInfo]:
 
 
 def _fallback_effort(model_id: str) -> tuple[str, tuple[str, ...]]:
-    """Effort support for the offline path, keyed on family."""
+    """Effort support for the offline path, keyed on family and capability.
+
+    Only used when live discovery fails; the catalog's own schema wins whenever
+    it is reachable. Keyed on family and context tier rather than an exhaustive
+    name list, so a model missing from ``_FALLBACK`` (internal preview, new
+    release, account-specific entitlement) still gets a usable effort field
+    instead of silently losing reasoning control.
+    """
     if model_id.startswith("gpt-"):
         return "reasoning", ("none", "low", "medium", "high", "xhigh", "max")
-    if model_id in (
-        "claude-opus-5",
-        "claude-sonnet-5",
-        "claude-opus-4.8",
-        "claude-opus-4.7",
-    ):
+
+    lowered = model_id.lower()
+    if "claude" not in lowered:
+        return "", ()
+
+    context = 0
+    for mid, ctx, _out in _FALLBACK:
+        if mid == model_id:
+            context = ctx
+            break
+
+    # The 1M-context Claude tier exposes structured effort; the 200K tier
+    # predates it. 4.6 tops out at "max" without "xhigh".
+    if context >= 1_000_000 or "-5" in lowered or "4.8" in lowered or "4.7" in lowered:
         return "output_config", ("low", "medium", "high", "xhigh", "max")
-    if model_id in ("claude-opus-4.6", "claude-sonnet-4.6"):
+    if "4.6" in lowered:
         return "output_config", ("low", "medium", "high", "max")
     return "", ()
 
@@ -202,8 +223,64 @@ def get_catalog(force: bool = False) -> dict[str, ModelInfo]:
     return catalog
 
 
-def _sort_key(model_id: str) -> tuple[int, str]:
-    return (_RANK.get(model_id, 500), model_id)
+def _capability_tier(model_id: str, catalog: dict[str, "ModelInfo"]) -> tuple[int, int, int]:
+    """Sortable capability tuple: (family, -context, -max_output).
+
+    Lower sorts better. Family order is Opus, then other Claude, then GPT, then
+    everything else, matching the hand-written ``_RANK`` ordering.
+    """
+    entry = catalog.get(model_id)
+    low = model_id.lower()
+    if "opus" in low:
+        family = 0
+    elif "sonnet" in low or "claude" in low:
+        family = 1
+    elif "gpt" in low:
+        family = 2
+    else:
+        family = 3
+    return (
+        family,
+        -(entry.context_window if entry else 0),
+        -(entry.max_output if entry else 0),
+    )
+
+
+def _derived_rank(model_id: str) -> tuple[float, str]:
+    """Rank a model the ``_RANK`` table does not name, using live capability.
+
+    Reached by internal previews, brand-new releases, and account-specific
+    entitlements. Without this they sorted after every named model regardless of
+    capability — a 1M-context Claude preview landed dead last in the picker
+    purely because its name was not in a hardcoded list.
+
+    The rank is interleaved with the named ones on the same scale: the model is
+    placed immediately BEFORE the best-ranked named model it out-classes, so an
+    entitled 1M/128K Claude preview lands with the other 1M Claude models rather
+    than below the 200K tier.
+    """
+    catalog = get_catalog()
+    mine = _capability_tier(model_id, catalog)
+
+    best_rank: float | None = None
+    for name, rank in _RANK.items():
+        if name not in catalog or name == "auto":
+            continue
+        # Strictly better than this named peer -> must sort above it.
+        if mine < _capability_tier(name, catalog):
+            best_rank = float(rank) if best_rank is None else min(best_rank, float(rank))
+
+    if best_rank is not None:
+        return (best_rank - 0.5, model_id)
+    # Out-classes nothing named: sort after the named block but before `auto`.
+    return (float(_RANK.get("auto", 19)) - 0.1, model_id)
+
+
+def _sort_key(model_id: str) -> tuple[float, str]:
+    ranked = _RANK.get(model_id)
+    if ranked is not None:
+        return (float(ranked), model_id)
+    return _derived_rank(model_id)
 
 
 def list_models() -> list[str]:
