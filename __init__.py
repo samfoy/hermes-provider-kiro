@@ -84,7 +84,66 @@ except Exception:  # pragma: no cover - defensive
 
 
 class KiroProfile(ProviderProfile):
-    """Kiro API via the local translating proxy."""
+    """Kiro API via the local translating proxy.
+
+    ``fallback_models`` is a live property rather than a static tuple. Hermes has
+    two catalog paths and they do not agree:
+
+    * chat / CLI model resolution calls ``fetch_models()`` (live, 21 models)
+    * the WebUI model picker reads the ``fallback_models`` **attribute** directly
+      (``hermes_cli/web_server.py`` ``_registered_provider_models``), and never
+      calls ``fetch_models()``
+
+    So a static tuple made the picker show only the curated subset while chat
+    could reach every model — a model you are entitled to was usable by
+    ``-m <id>`` but absent from the UI. Serving the live catalog through the
+    attribute fixes the picker without patching the upstream checkout (which is a
+    git clone: any edit there is lost on the next pull).
+
+    The curated tuple is retained as the seed and is still what callers get when
+    discovery fails, so an expired login degrades to a sane list instead of an
+    empty picker.
+    """
+
+    @property
+    def fallback_models(self) -> tuple:
+        """Live catalog, falling back to the curated seed.
+
+        Must never raise: this is an attribute read on UI and startup paths.
+        """
+        try:
+            from models import list_models  # type: ignore[import-not-found]
+
+            found = tuple(list_models())
+            if found:
+                return found
+        except Exception:
+            logger.debug("kiro: live catalog unavailable for picker", exc_info=True)
+        return tuple(getattr(self, "_seed_models", ()) or _FALLBACK_MODELS)
+
+    @fallback_models.setter
+    def fallback_models(self, value) -> None:
+        # The dataclass __init__ assigns the seed here.
+        self._seed_models = tuple(value or ())
+
+    def auth_status(self) -> dict:
+        """Live auth health, read from the kiro-cli token store.
+
+        Hermes' generic key check only proves a credential exists, and Kiro's
+        lives in kiro-cli's own SQLite store. An expired login therefore looked
+        fully configured while the model catalog silently shrank to the curated
+        seed. The WebUI reads the ``error`` field here and shows it on the
+        provider row.
+
+        Must never raise: this runs while the Settings payload is built.
+        """
+        try:
+            from credentials import auth_status as _status  # type: ignore[import-not-found]
+
+            return _status()
+        except Exception:
+            logger.debug("kiro: auth status unavailable", exc_info=True)
+            return {}
 
     def fetch_models(
         self,
@@ -99,15 +158,7 @@ class KiroProfile(ProviderProfile):
         startup paths (including the web server), so a transient auth failure
         must degrade to the curated list rather than showing an empty picker.
         """
-        try:
-            from models import list_models  # type: ignore[import-not-found]
-
-            found = list_models()
-            if found:
-                return found
-        except Exception:
-            logger.debug("kiro: live model discovery failed", exc_info=True)
-        return list(_FALLBACK_MODELS)
+        return list(self.fallback_models)
 
 
 def _resolve_base_url() -> str:

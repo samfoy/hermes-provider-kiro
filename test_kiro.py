@@ -11,10 +11,12 @@ reassembly, and the loopback binding.
 from __future__ import annotations
 
 import json
+import ssl
 import struct
 import sys
 import threading
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -380,6 +382,79 @@ def test_unsupported_effort_level_degrades_downward():
     assert build_effort("claude-opus-4.6", "xhigh")["output_config"] == {"effort": "high"}
 
 
+def test_ssl_context_has_trusted_cas_or_explains_why_not():
+    """Some interpreters ship no linked CA store, so ssl trusts nothing.
+
+    That made every HTTPS call fail with CERTIFICATE_VERIFY_FAILED, catalog
+    discovery raise, and the picker silently show only the curated subset. The
+    resolved context must carry CAs — and must never disable verification, since
+    these requests carry a live bearer token.
+    """
+    import credentials as creds_mod
+
+    assert creds_mod._SSL_CONTEXT.get_ca_certs(), "no trusted CAs resolved"
+    assert creds_mod._SSL_CONTEXT.verify_mode == ssl.CERT_REQUIRED
+    assert creds_mod._SSL_CONTEXT.check_hostname is True
+
+
+def test_ssl_context_builder_recovers_from_an_empty_default_store(monkeypatch):
+    """Simulate the broken interpreter: default context with zero CAs."""
+    import credentials as creds_mod
+
+    real = ssl.create_default_context
+    calls = {"n": 0}
+
+    def fake(*args, **kwargs):
+        calls["n"] += 1
+        # First call mimics a build with no linked CA store.
+        if calls["n"] == 1 and not args and not kwargs:
+            ctx = real()
+            monkeypatch.setattr(ctx, "get_ca_certs", lambda *a, **k: [], raising=False)
+            return ctx
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", fake)
+    ctx = creds_mod._build_ssl_context()
+    assert ctx.get_ca_certs(), "builder must find a usable CA bundle"
+
+
+# ── provider profile / picker plumbing ──────────────────────────────────────
+def test_fallback_models_attribute_serves_the_live_catalog():
+    """The WebUI picker reads the ``fallback_models`` ATTRIBUTE, not fetch_models().
+
+    ``hermes_cli/web_server.py::_registered_provider_models`` never calls
+    ``fetch_models()``, so a static tuple here showed only the curated subset in
+    the picker while chat could reach every model. Regression guard: the
+    attribute must expose the full live catalog and agree with fetch_models().
+    """
+    import importlib
+
+    plugin = importlib.import_module("__init__")
+    profile = plugin.profile
+
+    attr = list(profile.fallback_models)
+    fetched = list(profile.fetch_models())
+    assert attr == fetched, "picker path and chat path must not disagree"
+    # The seed is 13 curated ids; a live catalog is strictly larger.
+    assert len(attr) >= len(plugin._FALLBACK_MODELS)
+    assert "claude-opus-5" in attr
+
+
+def test_fallback_models_never_returns_empty_even_when_discovery_fails(monkeypatch):
+    """An attribute read on a UI path must degrade, never raise or empty out."""
+    import importlib
+
+    import models as models_mod
+
+    plugin = importlib.import_module("__init__")
+    monkeypatch.setattr(
+        models_mod, "list_models", lambda: (_ for _ in ()).throw(RuntimeError("no auth"))
+    )
+    got = list(plugin.profile.fallback_models)
+    assert got, "must fall back to the curated seed"
+    assert "claude-opus-5" in got
+
+
 # ── proxy binding ───────────────────────────────────────────────────────────
 def test_proxy_binds_loopback_only_and_start_is_idempotent():
     proxy = KiroProxy(pinned_port=0)
@@ -446,6 +521,258 @@ def test_hermes_reads_real_context_windows_from_the_proxy():
         assert _resolve_endpoint_context_length("gpt-5.6-sol", url, "x") == 272_000
     finally:
         proxy._server.shutdown()
+
+
+# ── Credential store resolution and auth health ─────────────────────────────
+# These guard the failure that stranded a live install: a token row present with
+# a refresh token but NO device-registration row produced a credential with empty
+# client_id/client_secret. It looked valid to every caller, could never refresh,
+# and the model catalog silently shrank to the curated seed with no error shown.
+
+
+def _make_store(path, rows: dict):
+    """Write a minimal kiro-cli auth_kv store."""
+    import sqlite3
+
+    conn = sqlite3.connect(str(path))
+    try:
+        with conn:
+            conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+            for key, value in rows.items():
+                conn.execute(
+                    "INSERT INTO auth_kv (key, value) VALUES (?, ?)",
+                    (key, json.dumps(value)),
+                )
+    finally:
+        conn.close()
+
+
+def _token(expires_at="2099-01-01T00:00:00Z", refresh="r-tok"):
+    return {
+        "access_token": "a-tok",
+        "refresh_token": refresh,
+        "expires_at": expires_at,
+        "region": "us-east-1",
+    }
+
+
+def _registration(secret_expires="2099-01-01T00:00:00Z"):
+    return {
+        "client_id": "cid",
+        "client_secret": "csecret",
+        "client_secret_expires_at": secret_expires,
+    }
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    """Point credentials.py at a throwaway store, isolated from the real one."""
+    import credentials
+
+    db = tmp_path / "data.sqlite3"
+    monkeypatch.setattr(credentials, "_KIRO_CLI_DB", db)
+    monkeypatch.setattr(credentials, "_WRITE_LOCK_PATH", tmp_path / ".lock")
+    # Never let a real IDE token leak into these assertions.
+    monkeypatch.setattr(credentials, "_IDE_TOKEN_PATH", tmp_path / "absent.json")
+    monkeypatch.setattr(credentials, "_cached", None, raising=False)
+    monkeypatch.setattr(credentials, "_auth_error", None, raising=False)
+    return db
+
+
+def test_credential_without_registration_is_not_refreshable(store):
+    """The exact live failure: token present, registration row missing."""
+    import credentials
+
+    _make_store(store, {"kirocli:odic:token": _token()})
+    creds = credentials._from_kiro_cli()
+
+    assert creds is not None, "an unexpired token is still usable"
+    assert not creds.refreshable, "no client registration means refresh is impossible"
+    assert "cannot be refreshed" in (creds.auth_warning() or "")
+
+
+def test_registration_present_is_refreshable(store):
+    import credentials
+
+    _make_store(
+        store,
+        {
+            "kirocli:odic:token": _token(),
+            "kirocli:odic:device-registration": _registration(),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+
+    assert creds.refreshable
+    assert creds.client_id == "cid"
+    assert creds.auth_warning() is None
+
+
+def test_falls_back_to_legacy_key_prefix(store):
+    """An install carrying only the older prefix still resolves."""
+    import credentials
+
+    _make_store(
+        store,
+        {
+            "codewhisperer:odic:token": _token(),
+            "codewhisperer:odic:device-registration": _registration(),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+
+    assert creds is not None
+    assert creds.refreshable
+    assert credentials._resolved_token_key() == "codewhisperer:odic:token"
+
+
+def test_refreshable_prefix_wins_over_unrefreshable_one(store):
+    """Both prefixes present: pick the pair that can actually refresh.
+
+    Pairing a token with another prefix's registration yields invalid_grant, so
+    the token and registration must come from the SAME prefix.
+    """
+    import credentials
+
+    _make_store(
+        store,
+        {
+            "kirocli:odic:token": _token(refresh="new-tok"),
+            "codewhisperer:odic:token": _token(refresh="old-tok"),
+            "codewhisperer:odic:device-registration": _registration(),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+
+    assert creds.refreshable
+    assert creds.refresh_token == "old-tok", "must keep the pair that has a registration"
+    assert credentials._resolved_token_key() == "codewhisperer:odic:token"
+
+
+def test_write_back_targets_the_resolved_prefix(store):
+    """A refreshed token must land in the row the next read resolves."""
+    import sqlite3
+
+    import credentials
+
+    _make_store(
+        store,
+        {
+            "codewhisperer:odic:token": _token(),
+            "codewhisperer:odic:device-registration": _registration(),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+    creds.access_token = "rotated"
+    credentials._write_back_kiro_cli(creds)
+
+    conn = sqlite3.connect(str(store))
+    try:
+        raw = conn.execute(
+            "SELECT value FROM auth_kv WHERE key = 'codewhisperer:odic:token'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert json.loads(raw)["access_token"] == "rotated"
+
+
+def test_write_back_preserves_identity_fields(store):
+    """Only token fields are touched: start_url/scopes belong to the user."""
+    import sqlite3
+
+    import credentials
+
+    row = _token()
+    row["start_url"] = "https://example.awsapps.com/start"
+    row["scopes"] = ["codewhisperer:completions"]
+    _make_store(
+        store,
+        {
+            "kirocli:odic:token": row,
+            "kirocli:odic:device-registration": _registration(),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+    creds.access_token = "rotated"
+    credentials._write_back_kiro_cli(creds)
+
+    conn = sqlite3.connect(str(store))
+    try:
+        raw = conn.execute(
+            "SELECT value FROM auth_kv WHERE key = 'kirocli:odic:token'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    saved = json.loads(raw)
+    assert saved["start_url"] == "https://example.awsapps.com/start"
+    assert saved["scopes"] == ["codewhisperer:completions"]
+
+
+def test_expiring_registration_warns_before_it_breaks(store):
+    """Warn while refresh still works, so login happens before the outage."""
+    import time as _time
+
+    import credentials
+
+    soon = datetime.fromtimestamp(_time.time() + 3 * 86400, timezone.utc)
+    _make_store(
+        store,
+        {
+            "kirocli:odic:token": _token(),
+            "kirocli:odic:device-registration": _registration(
+                secret_expires=soon.isoformat().replace("+00:00", "Z")
+            ),
+        },
+    )
+    creds = credentials._from_kiro_cli()
+
+    assert creds.refreshable, "still refreshable — this is a warning, not a failure"
+    warning = creds.auth_warning() or ""
+    assert "registration expires in" in warning.lower()
+
+
+def test_unrefreshable_credential_reports_auth_error(store):
+    """get_credentials records a warning callers can surface without raising."""
+    import credentials
+
+    _make_store(store, {"kirocli:odic:token": _token()})
+    creds = credentials.get_credentials()
+
+    assert creds.access_token == "a-tok"
+    assert "cannot be refreshed" in (credentials.auth_error() or "")
+
+
+def test_auth_status_reports_missing_credentials(store):
+    """No store at all is an auth error, not an empty success."""
+    import credentials
+
+    status = credentials.auth_status()
+
+    assert status["ok"] is False
+    assert "kiro-cli login" in status["error"]
+
+
+def test_catalog_fallback_is_logged_loudly(store, monkeypatch, caplog):
+    """A silent fallback is the bug: it reads as a working provider."""
+    import logging
+
+    import models
+
+    monkeypatch.setattr(models, "_cache", None, raising=False)
+    monkeypatch.setattr(models, "_cache_time", 0.0, raising=False)
+    monkeypatch.setattr(
+        models, "list_catalog_models", lambda: (_ for _ in ()).throw(RuntimeError("no auth"))
+    )
+
+    with caplog.at_level(logging.WARNING):
+        catalog = models.get_catalog(force=True)
+
+    assert set(catalog) == set(models._fallback_catalog()), "still degrades, but visibly"
+    assert any(
+        "live model catalog unavailable" in r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+    ), "fallback must warn, not debug"
 
 
 if __name__ == "__main__":

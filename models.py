@@ -215,7 +215,20 @@ def get_catalog(force: bool = False) -> dict[str, ModelInfo]:
         logger.debug("kiro: catalog discovery failed", exc_info=True)
 
     if not catalog:
-        logger.debug("kiro: using curated fallback catalog")
+        # Loud, not debug. A silent fall back to the curated list looks like a
+        # working provider that quietly lost its best models, which is how an
+        # expired login got misread as a model-ranking bug.
+        try:
+            from credentials import auth_error  # type: ignore[import-not-found]
+
+            reason = auth_error()
+        except Exception:  # pragma: no cover - defensive
+            reason = None
+        logger.warning(
+            "kiro: live model catalog unavailable, serving %d curated models%s",
+            len(_FALLBACK),
+            f" ({reason})" if reason else "",
+        )
         catalog = _fallback_catalog()
 
     _cache = catalog

@@ -36,6 +36,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from credentials import (
+    _SSL_CONTEXT,
     KiroAuthError,
     get_credentials,
     get_profile_arn,
@@ -226,7 +227,12 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             try:
-                return urllib.request.urlopen(req, timeout=300), creds
+                # Shared TLS context: some interpreters have no linked CA store,
+                # so the default context trusts nothing (see credentials.py).
+                return (
+                    urllib.request.urlopen(req, timeout=300, context=_SSL_CONTEXT),
+                    creds,
+                )
             except urllib.error.HTTPError as exc:
                 if exc.code == 403 and attempt == 0:
                     logger.info("kiro-proxy: 403 — refreshing credentials and retrying")
